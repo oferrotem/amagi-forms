@@ -15,7 +15,7 @@
  */
 
 const CONFIG = {
-  TEMPLATE_DOC_ID: '1qUwuy9ZEKXtU7BlkxxI_Uz2veHQWH6eE1dEFJLujoes', // LOI - ... - Project Form (curly-bracket template)
+  TEMPLATE_DOC_ID: '1ZwkVg_-X4sro4zSW8iED-kz_mz2zGqrD4Mq20fkyrgc', // "LOI Template - web form" (copy of the Project Form template with signature markers)
   PARENT_FOLDER_ID: '16klne0iD5l8COGwDwNOVrLAWss-kfu6J',          // LOI 2025: Project SPV LOIs
   SHEET_ID: '1KH3ya9MOKarTfTRzKFG4evC0XoDiFomr_74gSjpqNb4',        // Amagi LOI Form
   ADMIN_EMAIL: 'ofer@amagi.life',
@@ -37,6 +37,9 @@ const SHEET_HEADERS = [
   'Project Overview/Business Plan Summary',
   'Status', 'Folder', 'LOI Doc', 'Signed PDF', 'Countersigned at', 'Source',
 ];
+
+const AMAGI_SIG_PENDING = '[awaiting Amagi countersignature]';
+const AMAGI_DATE_PENDING = '[on countersignature]';
 
 const REQUIRED = ['individualName', 'projectName', 'streetAddress', 'country', 'email', 'projectType',
   'projectStage', 'expectedTimeline', 'projectMission', 'residentialUnits', 'expectedResidents', 'landArea',
@@ -140,9 +143,10 @@ function handleSubmit_(req) {
     replaceLiteral_(body, '{{Project Overview/Business Plan Summary}}',
       uploads.overview ? uploads.overview.name : 'Not provided', uploads.overview && uploads.overview.url);
 
-    // Project signature on the first "By:" line after "Acknowledged and Agreed"
-    const blocks = signatureBlocks_(body);
-    if (blocks.project.by) insertSignature_(blocks.project.by, sigBlob);
+    // Project signature replaces the {{Project Signature}} marker
+    placeSignature_(body, '{{Project Signature}}', sigBlob);
+    replaceLiteral_(body, '{{Amagi Signature}}', AMAGI_SIG_PENDING);
+    replaceLiteral_(body, '{{Amagi Date}}', AMAGI_DATE_PENDING);
 
     // Audit trail
     appendAuditTrail_(body, {
@@ -157,7 +161,7 @@ function handleSubmit_(req) {
 
     // Sheet row
     const sheet = ensureSheet_();
-    sheet.appendRow([
+    sheet.appendRow(safeRow_([
       id, Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, clean.email.toLowerCase())
         .map(b => ((b + 256) % 256).toString(16).padStart(2, '0')).join('').slice(0, 7),
       Utilities.formatDate(now, CONFIG.TIMEZONE, 'yyyy-MM-dd H:mm:ss'),
@@ -168,7 +172,7 @@ function handleSubmit_(req) {
       clean.committedResidents, clean.committedDeposits, sigFile.getUrl(), clean.title,
       uploads.testimonial ? uploads.testimonial.url : '', uploads.overview ? uploads.overview.url : '',
       'Pending countersignature', folder.getUrl(), docFile.getUrl(), '', '', 'forms.amagi.life',
-    ]);
+    ]));
     const row = sheet.getLastRow();
 
     PropertiesService.getScriptProperties().setProperty('sub_' + id, JSON.stringify({
@@ -187,8 +191,10 @@ function handleSubmit_(req) {
         '</b> (' + esc_(clean.country) + ').</p>' +
         '<p>' + esc_(clean.projectType) + '</p>' +
         '<p><a href="' + link + '" style="display:inline-block;background:#ffd34e;color:#1e272c;padding:12px 22px;border-radius:999px;text-decoration:none;font-weight:600">Review and countersign</a></p>' +
-        '<p style="font-size:13px;color:#676e73">Folder: <a href="' + folder.getUrl() + '">' + esc_(folder.getName()) + '</a></p>'),
-      attachments: [pendingPdf.getBlob()],
+        '<p style="font-size:13px;color:#676e73">Folder: <a href="' + folder.getUrl() + '">' + esc_(folder.getName()) + '</a></p>' +
+        '<p style="font-size:12px;color:#676e73;word-break:break-all">Countersign link: ' + link + '</p>'),
+      body: 'New Letter of Intent from ' + clean.individualName + ' (' + clean.projectName + ').\nCountersign: ' + link + '\nFolder: ' + folder.getUrl(),
+      attachments: [pendingPdf.getBlob().setName(attachName_('[PENDING]', clean.projectName))],
       name: 'Amagi Life',
     });
     MailApp.sendEmail({
@@ -271,13 +277,8 @@ function handleCountersign_(req) {
 
     const doc = DocumentApp.openById(sub.docId);
     const body = doc.getBody();
-    const blocks = signatureBlocks_(body);
-    if (blocks.amagi.by) insertSignature_(blocks.amagi.by, sigBlob);
-    if (blocks.amagi.date) {
-      const t = blocks.amagi.date.editAsText();
-      const label = 'Date: ';
-      t.setText(label + fmtLong_(now));
-    }
+    placeSignature_(body, AMAGI_SIG_PENDING, sigBlob);
+    replaceLiteral_(body, AMAGI_DATE_PENDING, fmtLong_(now));
     // Audit trail update
     replaceLiteral_(body, 'Status: Pending countersignature', 'Status: Completed');
     body.appendParagraph('Countersigned by Amagi Life PTE LTD').setHeading(DocumentApp.ParagraphHeading.HEADING4);
@@ -312,7 +313,7 @@ function handleCountersign_(req) {
         '<p>Attached is the fully signed Letter of Intent between <b>' + esc_(sub.project) + '</b> and Amagi Life PTE LTD.</p>' +
         '<p>Thank you for signalling your curiosity and willingness to explore this together. We’ll be in touch about next steps.</p>' +
         '<p>— ' + CONFIG.ADMIN_NAME + ', Amagi Life</p>'),
-      attachments: [signedPdf.getBlob()],
+      attachments: [signedPdf.getBlob().setName(attachName_('[SIGNED]', sub.project))],
       name: 'Amagi Life',
       replyTo: CONFIG.ADMIN_EMAIL,
     });
@@ -347,24 +348,16 @@ function replaceLiteral_(body, placeholder, value, linkUrl) {
   }
 }
 
-/** Locate the "By:" and "Date:" paragraphs for each party. */
-function signatureBlocks_(body) {
-  const paras = body.getParagraphs();
-  const out = { project: {}, amagi: {} };
-  let zone = null;
-  for (let i = 0; i < paras.length; i++) {
-    const txt = paras[i].getText().trim();
-    if (/^Acknowledged and Agreed/i.test(txt)) { zone = 'project'; continue; }
-    if (/^Amagi Life PTE LTD$/i.test(txt) && zone) { zone = 'amagi'; continue; }
-    if (/^This Letter of Intent may be executed/i.test(txt)) break;
-    if (!zone) continue;
-    if (/^By:/.test(txt) && !out[zone].by) out[zone].by = paras[i];
-    if (/^Date:/.test(txt) && !out[zone].date) out[zone].date = paras[i];
+/** Replace a marker (alone at the end of its paragraph, e.g. "By: {{Project Signature}}") with an image. */
+function placeSignature_(body, marker, blob) {
+  const found = body.findText(escRe_(marker));
+  if (!found) return;
+  const text = found.getElement().asText();
+  text.deleteText(found.getStartOffset(), found.getEndOffsetInclusive());
+  let para = text.getParent();
+  while (para && para.getType() !== DocumentApp.ElementType.PARAGRAPH && para.getType() !== DocumentApp.ElementType.LIST_ITEM) {
+    para = para.getParent();
   }
-  return out;
-}
-
-function insertSignature_(para, blob) {
   const img = para.appendInlineImage(blob.copyBlob());
   const w = img.getWidth(), h = img.getHeight();
   const targetW = 170;
@@ -434,6 +427,15 @@ function sanitize_(f) {
   out.individualName = out.individualName.replace(/[\/\\]/g, '-');
   out.projectName = out.projectName.replace(/[\/\\]/g, '-');
   return out;
+}
+
+/** Stop the sheet treating user text like "+66…" or "=…" as a formula. */
+function safeRow_(row) {
+  return row.map(v => (typeof v === 'string' && /^[=+\-@]/.test(v)) ? "'" + v : v);
+}
+
+function attachName_(prefix, project) {
+  return prefix + ' LOI - ' + String(project).replace(/[\\/:*?"<>|]/g, '-') + ' & Amagi Life.pdf';
 }
 
 function stripDollar_(v) { return String(v || '').replace(/^\s*\$\s*/, ''); }
