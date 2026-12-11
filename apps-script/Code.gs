@@ -234,7 +234,10 @@ function handleGet_(req) {
   const saved = PropertiesService.getScriptProperties().getProperty('admin_sig_file');
   let savedSig = '';
   if (saved) {
-    try { savedSig = 'data:image/png;base64,' + Utilities.base64Encode(DriveApp.getFileById(saved).getBlob().getBytes()); } catch (e) { }
+    try {
+      const sf = DriveApp.getFileById(saved);
+      if (!sf.isTrashed()) savedSig = 'data:image/png;base64,' + Utilities.base64Encode(sf.getBlob().getBytes());
+    } catch (e) { }
   }
   return {
     ok: true,
